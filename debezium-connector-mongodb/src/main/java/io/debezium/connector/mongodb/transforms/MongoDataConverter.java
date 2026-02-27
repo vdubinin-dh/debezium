@@ -186,9 +186,23 @@ public class MongoDataConverter {
             String field = entry.getKey();
             Map<Object, BsonType> newValue = entry.getValue();
             BsonType type = newValue.values().iterator().next();
-            Schema schema = getSchema(type);
             Object value = newValue.keySet().iterator().next();
 
+            // An empty array is represented as an empty map with type ARRAY.
+            // When a non-empty array schema for the same field is already known,
+            // skip the empty array to preserve the richer type information.
+            boolean isEmptyArray = type == BsonType.ARRAY && isEmptyNestedMapObject(value);
+            if (isEmptyArray) {
+                if (!baseDocument.containsKey(field)) {
+                    // First occurrence: store empty array as a placeholder that can be
+                    // replaced if a non-empty array for the same field appears later.
+                    baseDocument.put(field, new LinkedHashMap<>(newValue));
+                    fieldSchemas.computeIfAbsent(field, k -> new LinkedHashSet<>()).add(getSchema(type));
+                }
+                continue;
+            }
+
+            Schema schema = getSchema(type);
             fieldSchemas.computeIfAbsent(field, k -> new LinkedHashSet<>()).add(schema);
 
             if (isNestedMapObject(value) && type == BsonType.DOCUMENT) {

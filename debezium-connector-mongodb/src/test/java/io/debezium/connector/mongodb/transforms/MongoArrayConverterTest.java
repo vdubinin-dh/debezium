@@ -104,6 +104,28 @@ public class MongoArrayConverterTest {
               ]
             }""");
 
+    // Reproduces the issue where some documents in an array have a non-empty sub-array
+    // (e.g. tag_ids: [42]) while others have an empty sub-array ([]).
+    // The schema should be inferred from the non-empty instances (INT32), not defaulted to STRING.
+    private static final String MIXED_EMPTY_AND_NON_EMPTY_SUB_ARRAYS = lines("""
+            {
+              "items": [
+                {"item_id": "ITEM001", "tag_ids": [42]},
+                {"item_id": "ITEM002", "tag_ids": [42]},
+                {"item_id": "ITEM003", "tag_ids": [42]},
+                {"item_id": "ITEM004", "tag_ids": []}
+              ]
+            }""");
+
+    private static final String MIXED_EMPTY_FIRST_THEN_NON_EMPTY_SUB_ARRAYS = lines("""
+            {
+              "items": [
+                {"item_id": "ITEM004", "tag_ids": []},
+                {"item_id": "ITEM001", "tag_ids": [42]},
+                {"item_id": "ITEM002", "tag_ids": [42]}
+              ]
+            }""");
+
     private static final String NESTED_SUB_DOCUMENT = lines("""
             {
               "pipeline": [
@@ -593,6 +615,106 @@ public class MongoArrayConverterTest {
                 }""";
 
         assertThat(struct.toString()).isEqualToIgnoringWhitespace(expectedStruct);
+    }
+
+    @Test
+    public void shouldInferSchemaFromNonEmptyArrayWhenSiblingDocumentHasEmptyArray() throws Exception {
+        // Schema must be inferred from the non-empty instances ([42] → INT32),
+        // not defaulted to STRING because the last document has an empty array.
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_EMPTY_AND_NON_EMPTY_SUB_ARRAYS);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+
+        assertThat(finalSchema)
+                .isEqualTo(
+                        SchemaBuilder.struct().name("array")
+                                .field("items", SchemaBuilder.array(
+                                        SchemaBuilder.struct().name("array.items").optional()
+                                                .field("item_id", Schema.OPTIONAL_STRING_SCHEMA)
+                                                .field("tag_ids", SchemaBuilder.array(Schema.OPTIONAL_INT32_SCHEMA).optional().build())
+                                                .build())
+                                        .optional().build())
+                                .build());
+    }
+
+    @Test
+    public void shouldBuildStructFromNonEmptyArrayWhenSiblingDocumentHasEmptyArray() {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_EMPTY_AND_NON_EMPTY_SUB_ARRAYS);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Struct struct = new Struct(finalSchema);
+        for (Map.Entry<String, BsonValue> bsonValueEntry : val.entrySet()) {
+            converter.buildStruct(bsonValueEntry, finalSchema, struct);
+        }
+
+        // @formatter:off
+        assertThat(struct.toString()).isEqualToIgnoringWhitespace("""
+                Struct{
+                    items=[
+                        Struct{item_id=ITEM001, tag_ids=[42]},
+                        Struct{item_id=ITEM002, tag_ids=[42]},
+                        Struct{item_id=ITEM003, tag_ids=[42]},
+                        Struct{item_id=ITEM004, tag_ids=[]}
+                    ]
+                }""");
+        // @formatter:on
+    }
+
+    @Test
+    public void shouldInferSchemaFromNonEmptyArrayWhenEmptyArrayAppearsFirst() throws Exception {
+        // Same scenario as above but with the empty-array document appearing before non-empty ones.
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_EMPTY_FIRST_THEN_NON_EMPTY_SUB_ARRAYS);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+
+        assertThat(finalSchema)
+                .isEqualTo(
+                        SchemaBuilder.struct().name("array")
+                                .field("items", SchemaBuilder.array(
+                                        SchemaBuilder.struct().name("array.items").optional()
+                                                .field("item_id", Schema.OPTIONAL_STRING_SCHEMA)
+                                                .field("tag_ids", SchemaBuilder.array(Schema.OPTIONAL_INT32_SCHEMA).optional().build())
+                                                .build())
+                                        .optional().build())
+                                .build());
+    }
+
+    @Test
+    public void shouldBuildStructWhenEmptyArrayAppearsFirst() {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_EMPTY_FIRST_THEN_NON_EMPTY_SUB_ARRAYS);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Struct struct = new Struct(finalSchema);
+        for (Map.Entry<String, BsonValue> bsonValueEntry : val.entrySet()) {
+            converter.buildStruct(bsonValueEntry, finalSchema, struct);
+        }
+
+        // @formatter:off
+        assertThat(struct.toString()).isEqualToIgnoringWhitespace("""
+                Struct{
+                    items=[
+                        Struct{item_id=ITEM004, tag_ids=[]},
+                        Struct{item_id=ITEM001, tag_ids=[42]},
+                        Struct{item_id=ITEM002, tag_ids=[42]}
+                    ]
+                }""");
+        // @formatter:on
     }
 
     @Test
