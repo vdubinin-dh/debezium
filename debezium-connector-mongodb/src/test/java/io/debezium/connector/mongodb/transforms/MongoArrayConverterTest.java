@@ -126,6 +126,25 @@ public class MongoArrayConverterTest {
               ]
             }""");
 
+    // Reproduces the issue where some documents in an array have a non-null sub-array
+    // (e.g. tags: [...]) while others have null for the same field.
+    // The schema should be inferred from the non-null instances, not conflict with NULL→STRING.
+    private static final String MIXED_NULL_AND_NON_NULL_ARRAY_FIELD = lines("""
+            {
+              "items": [
+                {"item_id": "ITEM001", "active": true, "tags": [{"key": "color", "value": "red"}]},
+                {"item_id": "ITEM002", "active": false, "tags": null}
+              ]
+            }""");
+
+    private static final String MIXED_NULL_FIRST_THEN_NON_NULL_ARRAY_FIELD = lines("""
+            {
+              "items": [
+                {"item_id": "ITEM001", "active": false, "tags": null},
+                {"item_id": "ITEM002", "active": true, "tags": [{"key": "color", "value": "red"}]}
+              ]
+            }""");
+
     private static final String NESTED_SUB_DOCUMENT = lines("""
             {
               "pipeline": [
@@ -715,6 +734,74 @@ public class MongoArrayConverterTest {
                     ]
                 }""");
         // @formatter:on
+    }
+
+    @Test
+    public void shouldInferSchemaWhenArrayFieldIsNullInSiblingDocument() throws Exception {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_NULL_AND_NON_NULL_ARRAY_FIELD);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Schema itemsElementSchema = finalSchema.field("items").schema().valueSchema();
+
+        assertThat(itemsElementSchema.field("item_id").schema()).isEqualTo(Schema.OPTIONAL_STRING_SCHEMA);
+        assertThat(itemsElementSchema.field("active").schema()).isEqualTo(Schema.OPTIONAL_BOOLEAN_SCHEMA);
+        assertThat(itemsElementSchema.field("tags")).isNotNull();
+    }
+
+    @Test
+    public void shouldBuildStructWhenArrayFieldIsNullInSiblingDocument() {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_NULL_AND_NON_NULL_ARRAY_FIELD);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Struct struct = new Struct(finalSchema);
+        for (Map.Entry<String, BsonValue> bsonValueEntry : val.entrySet()) {
+            converter.buildStruct(bsonValueEntry, finalSchema, struct);
+        }
+
+        assertThat(struct.toString()).contains("item_id=ITEM001");
+        assertThat(struct.toString()).contains("item_id=ITEM002");
+    }
+
+    @Test
+    public void shouldInferSchemaWhenNullFieldAppearsBeforeArrayField() throws Exception {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_NULL_FIRST_THEN_NON_NULL_ARRAY_FIELD);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Schema itemsElementSchema = finalSchema.field("items").schema().valueSchema();
+
+        assertThat(itemsElementSchema.field("item_id").schema()).isEqualTo(Schema.OPTIONAL_STRING_SCHEMA);
+        assertThat(itemsElementSchema.field("active").schema()).isEqualTo(Schema.OPTIONAL_BOOLEAN_SCHEMA);
+        assertThat(itemsElementSchema.field("tags")).isNotNull();
+    }
+
+    @Test
+    public void shouldBuildStructWhenNullFieldAppearsBeforeArrayField() {
+        final MongoDataConverter converter = new MongoDataConverter(ArrayEncoding.ARRAY);
+        final BsonDocument val = BsonDocument.parse(MIXED_NULL_FIRST_THEN_NON_NULL_ARRAY_FIELD);
+
+        Map<String, Map<Object, BsonType>> entry = converter.parseBsonDocument(val);
+        converter.buildSchema(entry, builder);
+
+        final Schema finalSchema = builder.build();
+        final Struct struct = new Struct(finalSchema);
+        for (Map.Entry<String, BsonValue> bsonValueEntry : val.entrySet()) {
+            converter.buildStruct(bsonValueEntry, finalSchema, struct);
+        }
+
+        assertThat(struct.toString()).contains("item_id=ITEM001");
+        assertThat(struct.toString()).contains("item_id=ITEM002");
     }
 
     @Test

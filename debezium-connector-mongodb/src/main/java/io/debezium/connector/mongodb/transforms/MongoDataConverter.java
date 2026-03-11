@@ -188,6 +188,17 @@ public class MongoDataConverter {
             BsonType type = newValue.values().iterator().next();
             Object value = newValue.keySet().iterator().next();
 
+            // A NULL value does not carry type information. When a non-NULL
+            // schema for the same field already exists, skip it to preserve
+            // the richer type. If it appears first, store it as a placeholder.
+            if (type == BsonType.NULL) {
+                if (!baseDocument.containsKey(field)) {
+                    baseDocument.put(field, new LinkedHashMap<>(newValue));
+                    fieldSchemas.computeIfAbsent(field, k -> new LinkedHashSet<>()).add(getSchema(type));
+                }
+                continue;
+            }
+
             // An empty array is represented as an empty map with type ARRAY.
             // When a non-empty array schema for the same field is already known,
             // skip the empty array to preserve the richer type information.
@@ -200,6 +211,16 @@ public class MongoDataConverter {
                     fieldSchemas.computeIfAbsent(field, k -> new LinkedHashSet<>()).add(getSchema(type));
                 }
                 continue;
+            }
+
+            // If the field was previously recorded only from a NULL value,
+            // clear the placeholder schema so the real type takes precedence.
+            if (baseDocument.containsKey(field)) {
+                Map<Object, BsonType> existingValue = baseDocument.get(field);
+                BsonType existingType = existingValue.values().iterator().next();
+                if (existingType == BsonType.NULL) {
+                    fieldSchemas.get(field).clear();
+                }
             }
 
             Schema schema = getSchema(type);
