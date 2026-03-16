@@ -16,6 +16,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -138,6 +139,15 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
         private final Condition resumed = lock.newCondition();
         private volatile boolean paused;
 
+        // Pipeline debug counters
+        private final AtomicLong fetchedDocCount = new AtomicLong(0);
+        private final AtomicLong fetchedEmptyCount = new AtomicLong(0);
+        private final AtomicLong enqueueSuccessCount = new AtomicLong(0);
+        private final AtomicLong enqueueFailCount = new AtomicLong(0);
+        private final AtomicLong polledCount = new AtomicLong(0);
+        private volatile long lastCounterLogTime = System.currentTimeMillis();
+        private static final long COUNTER_LOG_INTERVAL_MS = 10_000;
+
         public EventFetcher(ChangeStreamIterable<TResult> stream,
                             int capacity,
                             MongoDbStreamingChangeEventSourceMetrics metrics,
@@ -237,6 +247,9 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
             }
             else {
                 capacity.release();
+                if (event.hasDocument()) {
+                    polledCount.incrementAndGet();
+                }
             }
             return event;
         }
@@ -288,13 +301,20 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
                     }
                     var maybeEvent = fetchEvent(cursor);
                     if (maybeEvent.isEmpty()) {
+                        fetchedEmptyCount.incrementAndGet();
                         LOGGER.warn("Resume token not available on this poll");
                         continue;
                     }
                     lastEvent = maybeEvent.get();
+                    if (lastEvent.hasDocument()) {
+                        fetchedDocCount.incrementAndGet();
+                    }
                 }
                 repeat = !enqueue(lastEvent);
+                logCountersIfNeeded();
             }
+            LOGGER.info("PIPELINEDEBUG fetchEvents loop exiting. Final counters: fetched={}, fetchedEmpty={}, enqueueOk={}, enqueueFail={}, polled={}",
+                    fetchedDocCount.get(), fetchedEmptyCount.get(), enqueueSuccessCount.get(), enqueueFailCount.get(), polledCount.get());
         }
 
         private Optional<ResumableChangeStreamEvent<TResult>> fetchEvent(MongoChangeStreamCursor<ChangeStreamDocument<TResult>> cursor) {
@@ -325,11 +345,24 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
         private boolean enqueue(ResumableChangeStreamEvent<TResult> event) throws InterruptedException {
             var available = this.capacity.tryAcquire(QUEUE_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             if (!available) {
+                enqueueFailCount.incrementAndGet();
                 LOGGER.warn("Unable to acquire buffer lock, buffer queue is likely full");
                 return false;
             }
+            enqueueSuccessCount.incrementAndGet();
             // always true
             return queue.offer(event);
+        }
+
+        private void logCountersIfNeeded() {
+            long now = System.currentTimeMillis();
+            if (now - lastCounterLogTime >= COUNTER_LOG_INTERVAL_MS) {
+                lastCounterLogTime = now;
+                LOGGER.info("PIPELINEDEBUG [fetcher] fetched={}, fetchedEmpty={}, enqueueOk={}, enqueueFail={}, polled={}, bufferSize={}, semaphorePermits={}",
+                        fetchedDocCount.get(), fetchedEmptyCount.get(),
+                        enqueueSuccessCount.get(), enqueueFailCount.get(),
+                        polledCount.get(), queue.size(), capacity.availablePermits());
+            }
         }
     }
 

@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -90,6 +91,13 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
     private final AtomicReference<T> bufferedEvent = new AtomicReference<>();
 
     private volatile RuntimeException producerException;
+
+    // Pipeline debug counters
+    private final AtomicLong queueEnqueueCount = new AtomicLong(0);
+    private final AtomicLong queuePollCount = new AtomicLong(0);
+    private final AtomicLong queueFullWaitCount = new AtomicLong(0);
+    private volatile long lastQueueLogTime = System.currentTimeMillis();
+    private static final long QUEUE_LOG_INTERVAL_MS = 10_000;
 
     private ChangeEventQueue(Duration pollInterval, int maxQueueSize, int maxBatchSize, Supplier<LoggingContext.PreviousContext> loggingContextSupplier,
                              long maxQueueSizeInBytes, boolean buffering, QueueProvider<T> queueProvider) {
@@ -242,6 +250,7 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
             this.lock.lock();
 
             while (queue.size() >= maxQueueSize || (maxQueueSizeInBytes > 0 && currentQueueSizeInBytes >= maxQueueSizeInBytes)) {
+                queueFullWaitCount.incrementAndGet();
                 // signal poll() to drain queue
                 this.isFull.signalAll();
                 // queue size or queue sizeInBytes threshold reached, so wait a bit
@@ -249,6 +258,7 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
             }
 
             queue.enqueue(record);
+            queueEnqueueCount.incrementAndGet();
             // If we pass a positiveLong max.queue.size.in.bytes to enable handling queue size in bytes feature
             if (maxQueueSizeInBytes > 0) {
                 long messageSize = record.objectSize();
@@ -261,6 +271,8 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
                 // signal poll() to start draining queue and do not wait
                 this.isFull.signalAll();
             }
+
+            logQueueCountersIfNeeded();
         }
         finally {
             this.lock.unlock();
@@ -302,6 +314,10 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
                 }
                 // signal doEnqueue() to add more records
                 this.isNotFull.signalAll();
+                if (!records.isEmpty()) {
+                    LOGGER.info("PIPELINEDEBUG [queue-poll] returning {} records to Kafka Connect, queueRemaining={}",
+                            records.size(), queue.size());
+                }
                 return records;
             }
             finally {
@@ -330,8 +346,19 @@ public class ChangeEventQueue<T extends Sizeable> implements ChangeEventQueueMet
                 currentQueueSizeInBytes -= (objectSize == null ? 0L : objectSize);
             }
         }
+        queuePollCount.addAndGet(recordsToDrain);
         records.addAll(Arrays.asList(drainedRecords));
         return records.size();
+    }
+
+    private void logQueueCountersIfNeeded() {
+        long now = System.currentTimeMillis();
+        if (now - lastQueueLogTime >= QUEUE_LOG_INTERVAL_MS) {
+            lastQueueLogTime = now;
+            LOGGER.info("PIPELINEDEBUG [queue] enqueued={}, polled={}, fullWaits={}, currentSize={}, maxSize={}, currentSizeBytes={}, maxSizeBytes={}",
+                    queueEnqueueCount.get(), queuePollCount.get(), queueFullWaitCount.get(),
+                    queue.size(), maxQueueSize, currentQueueSizeInBytes, maxQueueSizeInBytes);
+        }
     }
 
     public void producerException(final RuntimeException producerException) {
