@@ -101,7 +101,9 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
         LOGGER.info("Reading change stream");
         final SplitEventHandler<BsonDocument> splitHandler = new SplitEventHandler<>();
         final ChangeStreamIterable<BsonDocument> stream = initChangeStream(client, effectiveOffset);
-        effectiveOffset.enableOffsetLag();
+        if (connectorConfig.isStreamingOffsetLagEnabled()) {
+            effectiveOffset.enableOffsetLag();
+        }
 
         try (var cursor = BufferingChangeStreamCursor.fromIterable(stream, taskContext, streamingMetrics, clock).start()) {
             while (context.isRunning()) {

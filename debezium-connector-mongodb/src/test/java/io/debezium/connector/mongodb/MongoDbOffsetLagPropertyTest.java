@@ -112,9 +112,9 @@ public class MongoDbOffsetLagPropertyTest {
         simulateStreamingStart(context);
 
         // Process event B — simulating dispatchChangeEvent() flow:
-        //   1. snapshotForLag() captures previous offset (patched code)
-        //   2. changeStreamEvent() updates position to B
-        //   3. getOffset() is called to build the SourceRecord
+        // 1. snapshotForLag() captures previous offset (patched code)
+        // 2. changeStreamEvent() updates position to B
+        // 3. getOffset() is called to build the SourceRecord
         simulatePreEventSnapshot(context);
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> sourceRecordOffset = context.getOffset();
@@ -125,7 +125,7 @@ public class MongoDbOffsetLagPropertyTest {
         // connector restart.
         //
         // On UNPATCHED code: getOffset() returns B's token → assertion FAILS
-        // On PATCHED code:   getOffset() returns A's token → assertion PASSES
+        // On PATCHED code: getOffset() returns A's token → assertion PASSES
         assertThat(sourceRecordOffset.get(SourceInfo.RESUME_TOKEN))
                 .as("SourceRecord offset must not contain the current event's resume token. " +
                         "Returning token_B here means the committed offset can advance past " +
@@ -165,9 +165,9 @@ public class MongoDbOffsetLagPropertyTest {
         simulateStreamingStart(context);
 
         // Process heartbeat B — simulating dispatchHeartbeatEvent() flow:
-        //   1. snapshotForLag()
-        //   2. noEvent() updates resume token
-        //   3. getOffset() called for heartbeat SourceRecord
+        // 1. snapshotForLag()
+        // 2. noEvent() updates resume token
+        // 3. getOffset() called for heartbeat SourceRecord
         simulatePreEventSnapshot(context);
         context.noEvent(createMockHeartbeat(RESUME_TOKEN_B));
         Map<String, ?> heartbeatOffset = context.getOffset();
