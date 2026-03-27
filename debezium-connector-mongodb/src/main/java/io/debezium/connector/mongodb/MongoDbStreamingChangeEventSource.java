@@ -101,6 +101,7 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
         LOGGER.info("Reading change stream");
         final SplitEventHandler<BsonDocument> splitHandler = new SplitEventHandler<>();
         final ChangeStreamIterable<BsonDocument> stream = initChangeStream(client, effectiveOffset);
+        effectiveOffset.enableOffsetLag();
 
         try (var cursor = BufferingChangeStreamCursor.fromIterable(stream, taskContext, streamingMetrics, clock).start()) {
             while (context.isRunning()) {
@@ -160,6 +161,7 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
                 event.getNamespace().getCollectionName());
 
         var emitter = new MongoDbChangeRecordEmitter(partition, offsetContext, clock, event, connectorConfig);
+        offsetContext.snapshotForLag();
         offsetContext.changeStreamEvent(event);
         dispatcher.dispatchDataChangeEvent(partition, collectionId, emitter);
     }
@@ -170,6 +172,7 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
                                         MongoDbOffsetContext offsetContext)
             throws InterruptedException {
         LOGGER.trace("No Change Stream event arrived");
+        offsetContext.snapshotForLag();
         offsetContext.noEvent(event);
         dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
     }
