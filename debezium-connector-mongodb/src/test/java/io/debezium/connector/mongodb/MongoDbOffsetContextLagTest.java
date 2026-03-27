@@ -184,6 +184,90 @@ public class MongoDbOffsetContextLagTest {
         assertThat(offset2.containsKey("mutated")).isFalse();
     }
 
+    // --- Batch boundary tests ---
+
+    @Test
+    void batchBoundarySnapshotsOffset() {
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        context.enableOffsetLag();
+
+        // Signal batch boundary and check at boundary
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary();
+
+        // Process event B — offset should now be A's (captured at boundary)
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        Map<String, ?> offset = context.getOffset();
+        assertThat(offset.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+    }
+
+    @Test
+    void laggedOffsetStaysFixedWithinBatch() {
+        context.enableOffsetLag();
+        Map<String, ?> initialOffset = context.getOffset();
+
+        // Process multiple events WITHOUT markBatchBoundary — laggedOffset stays fixed
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        context.snapshotForLagAtBatchBoundary(); // no boundary pending → no-op
+        assertThat(context.getOffset()).isEqualTo(initialOffset);
+
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        context.snapshotForLagAtBatchBoundary(); // still no boundary → no-op
+        assertThat(context.getOffset()).isEqualTo(initialOffset);
+
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
+        context.snapshotForLagAtBatchBoundary(); // still no boundary → no-op
+        assertThat(context.getOffset()).isEqualTo(initialOffset);
+    }
+
+    @Test
+    void allEventsInBatchCarrySameOffset() {
+        // Simulate: previous batch ended at A, now processing batch [B, C, D]
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        context.enableOffsetLag();
+
+        // Poll thread signals batch boundary
+        context.markBatchBoundary();
+
+        // Streaming thread: first event in new batch checks boundary
+        context.snapshotForLagAtBatchBoundary(); // captures position_after_A
+
+        // Batch events B, C — all should carry A's offset
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        Map<String, ?> offsetForB = context.getOffset();
+
+        context.snapshotForLagAtBatchBoundary(); // no boundary pending → no-op
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
+        Map<String, ?> offsetForC = context.getOffset();
+
+        assertThat(offsetForB.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+        assertThat(offsetForC.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+
+        // Next batch boundary signals
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary(); // captures position_after_C
+
+        // Next event should carry C's offset
+        BsonDocument resumeTokenD = BsonDocument.parse("{ \"_data\" : \"8263515EA0000000040000000000000004\" }");
+        BsonTimestamp timestampD = new BsonTimestamp(4000, 1);
+        context.changeStreamEvent(createMockEvent(resumeTokenD, timestampD));
+        Map<String, ?> offsetForD = context.getOffset();
+        assertThat(offsetForD.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_C_BASE64);
+    }
+
+    @Test
+    void snapshotForLagAtBatchBoundaryIsNoOpWhenLagDisabled() {
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+
+        // Mark boundary and check — should be no-op when lag is not enabled
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary();
+
+        // getOffset should return current (unlagged) offset
+        Map<String, ?> offset = context.getOffset();
+        assertThat(offset.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+    }
+
     // --- Helpers ---
 
     private ChangeStreamDocument<BsonDocument> createMockEvent(BsonDocument resumeToken, BsonTimestamp clusterTime) {

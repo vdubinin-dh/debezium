@@ -52,6 +52,7 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
 
     private volatile Map<String, ?> laggedOffset;
     private boolean offsetLagEnabled = false;
+    private volatile boolean batchBoundaryPending = false;
 
     public MongoDbOffsetContext(SourceInfo sourceInfo, TransactionContext transactionContext,
                                 IncrementalSnapshotContext<CollectionId> incrementalSnapshotContext) {
@@ -118,6 +119,34 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
     public void snapshotForLag() {
         if (offsetLagEnabled) {
             this.laggedOffset = buildCurrentOffset();
+        }
+    }
+
+    /**
+     * Signals that a poll batch boundary has been reached. Called from the poll thread
+     * after {@code ChangeEventQueue.poll()} returns a batch of records.
+     *
+     * <p>The streaming thread checks this flag via {@link #snapshotForLagAtBatchBoundary()}
+     * and snapshots the offset only when a boundary has been signaled. This ensures all
+     * records in a poll batch carry the same lagged offset (the position at the end of
+     * the previous batch), providing full-batch protection against data loss on shutdown.
+     */
+    public void markBatchBoundary() {
+        this.batchBoundaryPending = true;
+    }
+
+    /**
+     * Snapshots the offset at batch boundaries only. Called from the streaming thread
+     * at the top of each loop iteration. If a batch boundary has been signaled (via
+     * {@link #markBatchBoundary()}), captures the current offset and clears the flag.
+     * Otherwise, this is a no-op — the lagged offset stays fixed for the entire batch.
+     *
+     * <p>This method is a no-op if offset lag is not enabled.
+     */
+    public void snapshotForLagAtBatchBoundary() {
+        if (offsetLagEnabled && batchBoundaryPending) {
+            this.laggedOffset = buildCurrentOffset();
+            this.batchBoundaryPending = false;
         }
     }
 

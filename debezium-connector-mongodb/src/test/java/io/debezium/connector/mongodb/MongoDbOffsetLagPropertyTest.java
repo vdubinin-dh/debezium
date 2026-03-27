@@ -233,6 +233,67 @@ public class MongoDbOffsetLagPropertyTest {
                 .isEqualTo(RESUME_TOKEN_B_BASE64);
     }
 
+    // ---- Batch-level safety tests ----
+
+    @Test
+    void batchLevelLag_allEventsInBatchCarrySameOffset() {
+        // Simulate batch-level lag: markBatchBoundary + snapshotForLagAtBatchBoundary
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        simulateStreamingStart(context);
+
+        // Signal batch boundary (as poll thread would after queue.poll())
+        invokeIfExists(context, "markBatchBoundary");
+        // Streaming thread checks boundary at loop top
+        invokeIfExists(context, "snapshotForLagAtBatchBoundary");
+
+        // Process events B, C in same batch — no boundary between them
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        Map<String, ?> offsetForB = context.getOffset();
+
+        invokeIfExists(context, "snapshotForLagAtBatchBoundary"); // no boundary → no-op
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
+        Map<String, ?> offsetForC = context.getOffset();
+
+        // Both B and C must carry A's token (all events in same batch)
+        assertThat(offsetForB.get(SourceInfo.RESUME_TOKEN))
+                .as("All events in a batch must carry the same offset (previous batch end)")
+                .isEqualTo(RESUME_TOKEN_A_BASE64);
+        assertThat(offsetForC.get(SourceInfo.RESUME_TOKEN))
+                .as("All events in a batch must carry the same offset (previous batch end)")
+                .isEqualTo(RESUME_TOKEN_A_BASE64);
+
+        // Neither should contain their own token
+        assertThat(offsetForB.get(SourceInfo.RESUME_TOKEN))
+                .isNotEqualTo(RESUME_TOKEN_B_BASE64);
+        assertThat(offsetForC.get(SourceInfo.RESUME_TOKEN))
+                .isNotEqualTo(RESUME_TOKEN_C_BASE64);
+    }
+
+    @Test
+    void batchLevelLag_shutdownProtectsEntireBatch() {
+        // Simulate: batch [B, C, D] submitted but not ACKed. Shutdown occurs.
+        // Committed offset should be from end of PREVIOUS batch, not current.
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        simulateStreamingStart(context);
+
+        // Batch boundary after initial events
+        invokeIfExists(context, "markBatchBoundary");
+        invokeIfExists(context, "snapshotForLagAtBatchBoundary");
+
+        // Process batch [B, C]
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
+
+        // The last record's offset is what would be committed on shutdown
+        Map<String, ?> committedOffset = context.getOffset();
+
+        // Must be A's token, not C's — so restart replays B, C
+        assertThat(committedOffset.get(SourceInfo.RESUME_TOKEN))
+                .as("On shutdown, committed offset must protect the entire batch. " +
+                        "Committed offset should be A's token so B and C are replayed on restart.")
+                .isEqualTo(RESUME_TOKEN_A_BASE64);
+    }
+
     // ---- Helpers ----
 
     private ChangeStreamDocument<BsonDocument> createMockEvent(BsonDocument resumeToken, BsonTimestamp clusterTime) {
