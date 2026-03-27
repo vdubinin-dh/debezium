@@ -38,10 +38,11 @@ import io.debezium.connector.mongodb.events.BufferingChangeStreamCursor.Resumabl
  * patched code. On original code they <b>fail</b>, demonstrating the data loss bug.
  * On patched code they <b>pass</b>, demonstrating the fix.
  *
- * <p>The offset lag mechanism ({@code enableOffsetLag()}, {@code snapshotForLag()}) is
- * detected and invoked via reflection. On original code these methods do not exist, so
- * the lag is not active and {@code getOffset()} returns the current event's token —
- * exactly the behavior that causes data loss.
+ * <p>The offset lag mechanism ({@code enableOffsetLag()}, {@code markBatchBoundary()},
+ * {@code snapshotForLagAtBatchBoundary()}) is detected and invoked via reflection. On
+ * original code these methods do not exist, so the lag is not active and
+ * {@code getOffset()} returns the current event's token — exactly the behavior that
+ * causes data loss.
  */
 public class MongoDbOffsetLagPropertyTest {
 
@@ -82,12 +83,13 @@ public class MongoDbOffsetLagPropertyTest {
     }
 
     /**
-     * Simulates what {@code MongoDbStreamingChangeEventSource.dispatchChangeEvent()} does
-     * before updating the offset: captures the current offset as the lagged value. On
-     * original code this is a no-op.
+     * Simulates what the poll thread does after {@code ChangeEventQueue.poll()} returns
+     * a batch: signals a batch boundary so the streaming thread can snapshot the offset.
+     * On original code these methods don't exist — no-op.
      */
-    private void simulatePreEventSnapshot(MongoDbOffsetContext ctx) {
-        invokeIfExists(ctx, "snapshotForLag");
+    private void simulateBatchBoundary(MongoDbOffsetContext ctx) {
+        invokeIfExists(ctx, "markBatchBoundary");
+        invokeIfExists(ctx, "snapshotForLagAtBatchBoundary");
     }
 
     private void invokeIfExists(Object target, String methodName) {
@@ -111,11 +113,10 @@ public class MongoDbOffsetLagPropertyTest {
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         simulateStreamingStart(context);
 
-        // Process event B — simulating dispatchChangeEvent() flow:
-        // 1. snapshotForLag() captures previous offset (patched code)
+        // Process event B — simulating the streaming loop:
+        // 1. snapshotForLagAtBatchBoundary() checks for boundary (no-op in first batch)
         // 2. changeStreamEvent() updates position to B
         // 3. getOffset() is called to build the SourceRecord
-        simulatePreEventSnapshot(context);
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> sourceRecordOffset = context.getOffset();
 
@@ -124,8 +125,8 @@ public class MongoDbOffsetLagPropertyTest {
         // token even when B has not been durably delivered, causing data loss on
         // connector restart.
         //
-        // On UNPATCHED code: getOffset() returns B's token → assertion FAILS
-        // On PATCHED code: getOffset() returns A's token → assertion PASSES
+        // On UNPATCHED code: getOffset() returns B's token -> assertion FAILS
+        // On PATCHED code: getOffset() returns A's token (initial lag) -> assertion PASSES
         assertThat(sourceRecordOffset.get(SourceInfo.RESUME_TOKEN))
                 .as("SourceRecord offset must not contain the current event's resume token. " +
                         "Returning token_B here means the committed offset can advance past " +
@@ -134,29 +135,25 @@ public class MongoDbOffsetLagPropertyTest {
     }
 
     @Test
-    void dataChangeOffsetMustLagByOneEvent() {
+    void allEventsInFirstBatchCarryInitialOffset() {
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         simulateStreamingStart(context);
 
-        // Process event B
-        simulatePreEventSnapshot(context);
+        // Process events B, C in first batch (no batch boundary yet)
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> offsetForB = context.getOffset();
 
-        // Process event C
-        simulatePreEventSnapshot(context);
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
         Map<String, ?> offsetForC = context.getOffset();
 
-        // B's SourceRecord should carry A's token
+        // Both should carry A's token (initial lag, no batch boundary has been signaled)
         assertThat(offsetForB.get(SourceInfo.RESUME_TOKEN))
-                .as("Event B's SourceRecord offset should carry A's resume token (one-event lag)")
+                .as("Event B's SourceRecord offset should carry A's resume token (initial lag)")
                 .isEqualTo(RESUME_TOKEN_A_BASE64);
 
-        // C's SourceRecord should carry B's token
         assertThat(offsetForC.get(SourceInfo.RESUME_TOKEN))
-                .as("Event C's SourceRecord offset should carry B's resume token (one-event lag)")
-                .isEqualTo(RESUME_TOKEN_B_BASE64);
+                .as("Event C's SourceRecord offset should carry A's resume token (initial lag)")
+                .isEqualTo(RESUME_TOKEN_A_BASE64);
     }
 
     @Test
@@ -165,10 +162,9 @@ public class MongoDbOffsetLagPropertyTest {
         simulateStreamingStart(context);
 
         // Process heartbeat B — simulating dispatchHeartbeatEvent() flow:
-        // 1. snapshotForLag()
+        // 1. snapshotForLagAtBatchBoundary() (no-op in first batch)
         // 2. noEvent() updates resume token
         // 3. getOffset() called for heartbeat SourceRecord
-        simulatePreEventSnapshot(context);
         context.noEvent(createMockHeartbeat(RESUME_TOKEN_B));
         Map<String, ?> heartbeatOffset = context.getOffset();
 
@@ -187,7 +183,6 @@ public class MongoDbOffsetLagPropertyTest {
         simulateStreamingStart(context);
 
         // Very first streaming event
-        simulatePreEventSnapshot(context);
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         Map<String, ?> firstOffset = context.getOffset();
 
@@ -203,34 +198,25 @@ public class MongoDbOffsetLagPropertyTest {
     @Test
     void shutdownScenario_offsetMustPointBeforeUndeliveredEvent() {
         // Simulate a realistic shutdown scenario:
-        // Events A, B, C are processed. C is produced to Kafka but NOT durably delivered.
-        // On shutdown, Kafka Connect commits the offset from C's SourceRecord.
-        // After restart, the connector should replay C (not skip it).
+        // Events A, B, C are processed in the first batch. C is produced to Kafka
+        // but NOT durably delivered. On shutdown, Kafka Connect commits the offset
+        // from C's SourceRecord. After restart, the connector should replay C
+        // (not skip it).
 
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         simulateStreamingStart(context);
 
-        // Process A (already done above), B, C
-        simulatePreEventSnapshot(context);
+        // Process B, C in same batch (no batch boundary between them)
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
-
-        simulatePreEventSnapshot(context);
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
         Map<String, ?> offsetFromC = context.getOffset();
 
         // This is the offset that Kafka Connect would commit on shutdown.
         // It must NOT point to C (which wasn't durably delivered).
-        // It should point to B at most, so that C is replayed on restart.
         assertThat(offsetFromC.get(SourceInfo.RESUME_TOKEN))
                 .as("On shutdown, the committed offset must point before the undelivered event. " +
                         "If it points to C, the connector skips C on restart — permanent data loss.")
                 .isNotEqualTo(RESUME_TOKEN_C_BASE64);
-
-        // Specifically, it should be B's token
-        assertThat(offsetFromC.get(SourceInfo.RESUME_TOKEN))
-                .as("The committed offset should be the previous event's token (B), " +
-                        "so the undelivered event (C) is replayed on restart.")
-                .isEqualTo(RESUME_TOKEN_B_BASE64);
     }
 
     // ---- Batch-level safety tests ----
@@ -242,15 +228,13 @@ public class MongoDbOffsetLagPropertyTest {
         simulateStreamingStart(context);
 
         // Signal batch boundary (as poll thread would after queue.poll())
-        invokeIfExists(context, "markBatchBoundary");
-        // Streaming thread checks boundary at loop top
-        invokeIfExists(context, "snapshotForLagAtBatchBoundary");
+        simulateBatchBoundary(context);
 
         // Process events B, C in same batch — no boundary between them
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> offsetForB = context.getOffset();
 
-        invokeIfExists(context, "snapshotForLagAtBatchBoundary"); // no boundary → no-op
+        invokeIfExists(context, "snapshotForLagAtBatchBoundary"); // no boundary -> no-op
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
         Map<String, ?> offsetForC = context.getOffset();
 
@@ -271,14 +255,13 @@ public class MongoDbOffsetLagPropertyTest {
 
     @Test
     void batchLevelLag_shutdownProtectsEntireBatch() {
-        // Simulate: batch [B, C, D] submitted but not ACKed. Shutdown occurs.
+        // Simulate: batch [B, C] submitted but not ACKed. Shutdown occurs.
         // Committed offset should be from end of PREVIOUS batch, not current.
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         simulateStreamingStart(context);
 
         // Batch boundary after initial events
-        invokeIfExists(context, "markBatchBoundary");
-        invokeIfExists(context, "snapshotForLagAtBatchBoundary");
+        simulateBatchBoundary(context);
 
         // Process batch [B, C]
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));

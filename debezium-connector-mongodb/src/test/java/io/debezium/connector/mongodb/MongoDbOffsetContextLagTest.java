@@ -24,12 +24,21 @@ import io.debezium.config.Configuration;
 import io.debezium.connector.mongodb.events.BufferingChangeStreamCursor.ResumableChangeStreamEvent;
 
 /**
- * Tests for the offset lag mechanism in {@link MongoDbOffsetContext}.
+ * Tests for the per-batch offset lag mechanism in {@link MongoDbOffsetContext}.
  *
- * <p>The offset lag ensures that each SourceRecord carries the <em>previous</em> event's
- * resume token instead of the current event's, so the committed offset never advances
- * past what has been durably delivered to the broker. On restart this produces at most
- * one duplicate event — never a gap.
+ * <p>The offset lag ensures that all SourceRecords in a poll batch carry the offset
+ * from the end of the <em>previous</em> batch, so the committed offset never advances
+ * past what has been durably delivered to the broker. On restart this replays the
+ * entire last batch as duplicates — never a gap.
+ *
+ * <p>The mechanism has two parts:
+ * <ul>
+ *   <li>{@link MongoDbOffsetContext#markBatchBoundary()} — called from the poll thread
+ *       after {@code ChangeEventQueue.poll()} returns a batch</li>
+ *   <li>{@link MongoDbOffsetContext#snapshotForLagAtBatchBoundary()} — called from the
+ *       streaming thread at the top of each loop iteration; captures the current offset
+ *       only when a boundary has been signaled</li>
+ * </ul>
  */
 public class MongoDbOffsetContextLagTest {
 
@@ -60,6 +69,8 @@ public class MongoDbOffsetContextLagTest {
         context = MongoDbOffsetContext.empty(config);
     }
 
+    // --- Basic lag behavior ---
+
     @Test
     void getOffsetReturnsCurrentWhenLagDisabled() {
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
@@ -78,8 +89,7 @@ public class MongoDbOffsetContextLagTest {
         // Enable lag — captures current position as initial lagged offset
         context.enableOffsetLag();
 
-        // Process a new event
-        context.snapshotForLag();
+        // Process a new event (no batch boundary yet — first batch)
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
 
         // getOffset() should return the initial position, not B's
@@ -89,33 +99,12 @@ public class MongoDbOffsetContextLagTest {
     }
 
     @Test
-    void snapshotForLagCreatesOneEventLag() {
-        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
-        context.enableOffsetLag();
-
-        // Process event B — offset should be A's token
-        context.snapshotForLag();
-        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
-        Map<String, ?> offsetAfterB = context.getOffset();
-        assertThat(offsetAfterB.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
-        assertThat(offsetAfterB.get(SourceInfo.TIMESTAMP)).isEqualTo(TIMESTAMP_A.getTime());
-
-        // Process event C — offset should be B's token
-        context.snapshotForLag();
-        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
-        Map<String, ?> offsetAfterC = context.getOffset();
-        assertThat(offsetAfterC.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_B_BASE64);
-        assertThat(offsetAfterC.get(SourceInfo.TIMESTAMP)).isEqualTo(TIMESTAMP_B.getTime());
-    }
-
-    @Test
     void firstEventCarriesPreStreamingOffset() {
         // Fresh context — no events yet, initial position
         Map<String, ?> preStreamingOffset = context.getOffset();
         context.enableOffsetLag();
 
-        // First event
-        context.snapshotForLag();
+        // First event (no batch boundary yet — first batch)
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
 
         // Offset should be the pre-streaming initial offset
@@ -131,23 +120,10 @@ public class MongoDbOffsetContextLagTest {
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
         context.enableOffsetLag();
 
-        // Simulate a heartbeat (no document, just resume token)
-        context.snapshotForLag();
+        // Simulate a heartbeat (no document, just resume token) — still in first batch
         context.noEvent(createMockHeartbeat(RESUME_TOKEN_B));
 
-        // Offset should still be A's token
-        Map<String, ?> offset = context.getOffset();
-        assertThat(offset.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
-    }
-
-    @Test
-    void snapshotForLagIsNoOpWhenDisabled() {
-        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
-
-        // Call snapshotForLag without enabling lag — should not throw
-        context.snapshotForLag();
-
-        // getOffset should still return current (unlagged) offset
+        // Offset should still be A's token (initial lagged offset)
         Map<String, ?> offset = context.getOffset();
         assertThat(offset.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
     }
@@ -174,8 +150,9 @@ public class MongoDbOffsetContextLagTest {
         // Get the lagged offset
         Map<String, ?> offset1 = context.getOffset();
 
-        // Process next event
-        context.snapshotForLag();
+        // Signal batch boundary and process next event
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary();
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> offset2 = context.getOffset();
 
@@ -208,15 +185,15 @@ public class MongoDbOffsetContextLagTest {
 
         // Process multiple events WITHOUT markBatchBoundary — laggedOffset stays fixed
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
-        context.snapshotForLagAtBatchBoundary(); // no boundary pending → no-op
+        context.snapshotForLagAtBatchBoundary(); // no boundary pending -> no-op
         assertThat(context.getOffset()).isEqualTo(initialOffset);
 
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
-        context.snapshotForLagAtBatchBoundary(); // still no boundary → no-op
+        context.snapshotForLagAtBatchBoundary(); // still no boundary -> no-op
         assertThat(context.getOffset()).isEqualTo(initialOffset);
 
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
-        context.snapshotForLagAtBatchBoundary(); // still no boundary → no-op
+        context.snapshotForLagAtBatchBoundary(); // still no boundary -> no-op
         assertThat(context.getOffset()).isEqualTo(initialOffset);
     }
 
@@ -236,7 +213,7 @@ public class MongoDbOffsetContextLagTest {
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
         Map<String, ?> offsetForB = context.getOffset();
 
-        context.snapshotForLagAtBatchBoundary(); // no boundary pending → no-op
+        context.snapshotForLagAtBatchBoundary(); // no boundary pending -> no-op
         context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
         Map<String, ?> offsetForC = context.getOffset();
 
@@ -266,6 +243,31 @@ public class MongoDbOffsetContextLagTest {
         // getOffset should return current (unlagged) offset
         Map<String, ?> offset = context.getOffset();
         assertThat(offset.get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+    }
+
+    @Test
+    void batchBoundaryAdvancesLaggedOffsetAcrossBatches() {
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_A, TIMESTAMP_A));
+        context.enableOffsetLag();
+
+        // Batch 1: events B, C
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary(); // laggedOffset = A
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_B, TIMESTAMP_B));
+        context.changeStreamEvent(createMockEvent(RESUME_TOKEN_C, TIMESTAMP_C));
+
+        // Verify: all records in batch 1 carry A's offset
+        assertThat(context.getOffset().get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_A_BASE64);
+
+        // Batch 2: next batch boundary advances laggedOffset to C
+        context.markBatchBoundary();
+        context.snapshotForLagAtBatchBoundary(); // laggedOffset = C
+
+        BsonDocument resumeTokenD = BsonDocument.parse("{ \"_data\" : \"8263515EA0000000040000000000000004\" }");
+        context.changeStreamEvent(createMockEvent(resumeTokenD, new BsonTimestamp(4000, 1)));
+
+        // Verify: records in batch 2 carry C's offset
+        assertThat(context.getOffset().get(SourceInfo.RESUME_TOKEN)).isEqualTo(RESUME_TOKEN_C_BASE64);
     }
 
     // --- Helpers ---

@@ -94,32 +94,22 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
 
     /**
      * Enables offset lagging for streaming. When enabled, {@link #getOffset()} returns
-     * the offset captured before the most recent event was processed, creating a one-event
-     * lag. This ensures that the committed offset never advances past what has been durably
-     * delivered to the broker, preventing data loss on connector shutdown.
+     * the offset captured at the end of the previous poll batch, so all records in a batch
+     * carry the same lagged offset. This ensures that the committed offset never advances
+     * past what has been durably delivered to the broker, preventing data loss on connector
+     * shutdown — even for entire batches of up to {@code max.batch.size} records.
      *
      * <p>Must be called once before the streaming loop begins. The initial lagged offset is
      * set to the current offset (the position from snapshot completion or a previous run),
-     * so the first streaming event's SourceRecord carries this pre-streaming position.
+     * so all events in the first batch carry this pre-streaming position.
+     *
+     * @see #markBatchBoundary()
+     * @see #snapshotForLagAtBatchBoundary()
      */
     public void enableOffsetLag() {
         this.laggedOffset = buildCurrentOffset();
         this.offsetLagEnabled = true;
         LOGGER.info("Offset lag enabled; initial lagged offset: {}", laggedOffset);
-    }
-
-    /**
-     * Captures the current offset into the lagged offset field. Must be called BEFORE
-     * updating the offset context with the new event's position (via {@link #changeStreamEvent}
-     * or {@link #noEvent}). After this call, {@link #getOffset()} returns the just-captured
-     * snapshot until the next call to {@code snapshotForLag()}.
-     *
-     * <p>This method is a no-op if offset lag is not enabled.
-     */
-    public void snapshotForLag() {
-        if (offsetLagEnabled) {
-            this.laggedOffset = buildCurrentOffset();
-        }
     }
 
     /**

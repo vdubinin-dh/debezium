@@ -622,9 +622,10 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
             .withDefault(true)
             .withValidation(Field::isBoolean)
             .withDescription(
-                    "When true, each SourceRecord produced during streaming carries the previous event's resume token " +
-                            "instead of the current event's. This one-event lag ensures that the committed offset never advances " +
-                            "past what has been durably delivered to the broker, preventing data loss on connector shutdown. " +
+                    "When true, all SourceRecords in a poll batch carry the resume token from the end of the previous batch " +
+                            "instead of the current event's. This per-batch lag ensures that the committed offset never advances " +
+                            "past what has been durably delivered to the broker, preventing data loss of up to max.batch.size " +
+                            "records on connector shutdown. " +
                             "Requires producer.enable.idempotence=true (acks=all) in the Kafka producer config for the guarantee to hold. " +
                             "Disable only if you need to diagnose offset lag behavior or are running in an environment where " +
                             "at-most-once delivery is acceptable.");
