@@ -269,6 +269,10 @@ public final class MongoDbConnectorTask extends BaseSourceTask<MongoDbPartition,
     @Override
     public List<SourceRecord> doPoll() throws InterruptedException {
         List<DataChangeEvent> records = queue.poll();
+        if (coordinator != null) {
+            coordinator.getStreamingSource()
+                    .ifPresent(s -> s.getOffsetContext().markBatchBoundary());
+        }
         return records.stream().map(DataChangeEvent::getRecord).collect(Collectors.toList());
     }
 

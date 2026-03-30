@@ -50,6 +50,10 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
     private final TransactionContext transactionContext;
     private final IncrementalSnapshotContext<CollectionId> incrementalSnapshotContext;
 
+    private volatile Map<String, ?> laggedOffset;
+    private boolean offsetLagEnabled = false;
+    private volatile boolean batchBoundaryPending = false;
+
     public MongoDbOffsetContext(SourceInfo sourceInfo, TransactionContext transactionContext,
                                 IncrementalSnapshotContext<CollectionId> incrementalSnapshotContext) {
         super(sourceInfo);
@@ -67,6 +71,13 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
 
     @Override
     public Map<String, ?> getOffset() {
+        if (offsetLagEnabled) {
+            return laggedOffset;
+        }
+        return buildCurrentOffset();
+    }
+
+    private Map<String, ?> buildCurrentOffset() {
         SourceInfo.Position position = sourceInfo.position();
         Map<String, Object> offset = Collect.hashMapOf(
                 TIMESTAMP, position.getTime(),
@@ -79,6 +90,54 @@ public class MongoDbOffsetContext extends CommonOffsetContext<SourceInfo> {
         addResumeTokenToOffset(position, offset);
 
         return isInitialSnapshotRunning() ? offset : incrementalSnapshotContext.store(transactionContext.store(offset));
+    }
+
+    /**
+     * Enables offset lagging for streaming. When enabled, {@link #getOffset()} returns
+     * the offset captured at the end of the previous poll batch, so all records in a batch
+     * carry the same lagged offset. This ensures that the committed offset never advances
+     * past what has been durably delivered to the broker, preventing data loss on connector
+     * shutdown — even for entire batches of up to {@code max.batch.size} records.
+     *
+     * <p>Must be called once before the streaming loop begins. The initial lagged offset is
+     * set to the current offset (the position from snapshot completion or a previous run),
+     * so all events in the first batch carry this pre-streaming position.
+     *
+     * @see #markBatchBoundary()
+     * @see #snapshotForLagAtBatchBoundary()
+     */
+    public void enableOffsetLag() {
+        this.laggedOffset = buildCurrentOffset();
+        this.offsetLagEnabled = true;
+        LOGGER.info("Offset lag enabled; initial lagged offset: {}", laggedOffset);
+    }
+
+    /**
+     * Signals that a poll batch boundary has been reached. Called from the poll thread
+     * after {@code ChangeEventQueue.poll()} returns a batch of records.
+     *
+     * <p>The streaming thread checks this flag via {@link #snapshotForLagAtBatchBoundary()}
+     * and snapshots the offset only when a boundary has been signaled. This ensures all
+     * records in a poll batch carry the same lagged offset (the position at the end of
+     * the previous batch), providing full-batch protection against data loss on shutdown.
+     */
+    public void markBatchBoundary() {
+        this.batchBoundaryPending = true;
+    }
+
+    /**
+     * Snapshots the offset at batch boundaries only. Called from the streaming thread
+     * at the top of each loop iteration. If a batch boundary has been signaled (via
+     * {@link #markBatchBoundary()}), captures the current offset and clears the flag.
+     * Otherwise, this is a no-op — the lagged offset stays fixed for the entire batch.
+     *
+     * <p>This method is a no-op if offset lag is not enabled.
+     */
+    public void snapshotForLagAtBatchBoundary() {
+        if (offsetLagEnabled && batchBoundaryPending) {
+            this.laggedOffset = buildCurrentOffset();
+            this.batchBoundaryPending = false;
+        }
     }
 
     private Map<String, Object> addSessionTxnIdToOffset(SourceInfo.Position position, Map<String, Object> offset) {

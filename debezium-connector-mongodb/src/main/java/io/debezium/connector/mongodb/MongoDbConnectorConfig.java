@@ -614,6 +614,22 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
             .withDefault(false)
             .withType(Type.BOOLEAN);
 
+    public static final Field STREAMING_OFFSET_LAG_ENABLED = Field.create("mongodb.streaming.offset.lag.enabled")
+            .withDisplayName("Enable streaming offset lag")
+            .withType(Type.BOOLEAN)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.MEDIUM)
+            .withDefault(true)
+            .withValidation(Field::isBoolean)
+            .withDescription(
+                    "When true, all SourceRecords in a poll batch carry the resume token from the end of the previous batch " +
+                            "instead of the current event's. This per-batch lag ensures that the committed offset never advances " +
+                            "past what has been durably delivered to the broker, preventing data loss of up to max.batch.size " +
+                            "records on connector shutdown. " +
+                            "Requires producer.enable.idempotence=true (acks=all) in the Kafka producer config for the guarantee to hold. " +
+                            "Disable only if you need to diagnose offset lag behavior or are running in an environment where " +
+                            "at-most-once delivery is acceptable.");
+
     public static final Field USER = Field.create("mongodb.user")
             .withDisplayName("User")
             .withType(Type.STRING)
@@ -1045,7 +1061,8 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
             .connector(
                     SNAPSHOT_MODE,
                     CAPTURE_MODE,
-                    SCHEMA_NAME_ADJUSTMENT_MODE)
+                    SCHEMA_NAME_ADJUSTMENT_MODE,
+                    STREAMING_OFFSET_LAG_ENABLED)
             .create();
 
     /**
@@ -1087,6 +1104,7 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
     private final OversizeHandlingMode oversizeHandlingMode;
     private final FiltersMatchMode filtersMatchMode;
     private final int oversizeSkipThreshold;
+    private final boolean streamingOffsetLagEnabled;
 
     public MongoDbConnectorConfig(Configuration config) {
         super(config, DEFAULT_SNAPSHOT_FETCH_SIZE);
@@ -1140,6 +1158,7 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
 
         this.snapshotMaxThreads = resolveSnapshotMaxThreads(config);
         this.cursorMaxAwaitTimeMs = config.getInteger(MongoDbConnectorConfig.CURSOR_MAX_AWAIT_TIME_MS, 0);
+        this.streamingOffsetLagEnabled = config.getBoolean(MongoDbConnectorConfig.STREAMING_OFFSET_LAG_ENABLED);
     }
 
     private static int validateChangeStreamPipeline(Configuration config, Field field, ValidationOutput problems) {
@@ -1293,6 +1312,10 @@ public class MongoDbConnectorConfig extends CommonConnectorConfig implements Sha
 
     public boolean isOffsetInvalidationAllowed() {
         return offsetInvalidationAllowed;
+    }
+
+    public boolean isStreamingOffsetLagEnabled() {
+        return streamingOffsetLagEnabled;
     }
 
     public ConnectionString getConnectionString() {

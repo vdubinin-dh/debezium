@@ -279,7 +279,9 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
         try {
             boolean handled = false;
             if (changeRecordEmitter.ignoreRecord() || !filter.isIncluded(dataCollectionId)) {
-                LOGGER.trace("Filtered data change event for {}", dataCollectionId);
+                LOGGER.warn("PIPELINEDEBUG [dispatcher-filtered] event filtered out: collection={}, op={}, ignoreRecord={}, isIncluded={}",
+                        dataCollectionId, changeRecordEmitter.getOperation(),
+                        changeRecordEmitter.ignoreRecord(), filter.isIncluded(dataCollectionId));
                 eventListener.onFilteredEvent(partition, "source = " + dataCollectionId, changeRecordEmitter.getOperation());
                 dispatchFilteredEvent(changeRecordEmitter.getPartition(), changeRecordEmitter.getOffset());
             }
@@ -291,6 +293,8 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                     final Optional<DataCollectionSchema> replacementSchema = inconsistentSchemaHandler.handle(partition,
                             dataCollectionId, changeRecordEmitter);
                     if (!replacementSchema.isPresent()) {
+                        LOGGER.warn("PIPELINEDEBUG [dispatcher-noSchema] no schema found and no replacement for collection={}, returning false (event lost!)",
+                                dataCollectionId);
                         return false;
                     }
                     dataCollectionSchema = replacementSchema.get();
@@ -328,6 +332,10 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                             }
                             streamingReceiver.changeRecord(partition, schema, operation, key, value, offset, headers);
                         }
+                        else {
+                            LOGGER.warn("PIPELINEDEBUG [dispatcher-skippedOp] event skipped due to skippedOperations: op={}, key={}, collection={}",
+                                    operation, key, dataCollectionId);
+                        }
                     }
 
                     private boolean isASignalEventToProcess(T dataCollectionId, Operation operation) {
@@ -344,6 +352,8 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
             return handled;
         }
         catch (Exception e) {
+            LOGGER.warn("PIPELINEDEBUG [dispatcher-exception] caught {} in dispatchDataChangeEvent: {} — event will be lost if mode!=FAIL",
+                    e.getClass().getName(), e.getMessage());
             handleEventProcessingFailure(e, changeRecordEmitter.getOffset());
             return false;
         }
@@ -355,16 +365,18 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                 throw new ConnectException("Error while processing event at offset " + offsetContext.getOffset(), e);
             case WARN:
                 LOGGER.warn(
-                        "Error while processing event at offset {}", offsetContext.getOffset(), e);
+                        "PIPELINEDEBUG [handleFailure-WARN] Error while processing event at offset {} — EVENT DROPPED: {} {}",
+                        offsetContext.getOffset(), e.getClass().getName(), e.getMessage(), e);
                 break;
             case SKIP:
-                LOGGER.debug(
-                        "Error while processing event at offset {}", offsetContext.getOffset(), e);
+                LOGGER.warn(
+                        "PIPELINEDEBUG [handleFailure-SKIP] Error while processing event at offset {} — EVENT DROPPED: {} {}",
+                        offsetContext.getOffset(), e.getClass().getName(), e.getMessage(), e);
                 break;
             default:
-                LOGGER.debug(
-                        "Error while processing event with EventProcessingFailureHandlingMode not supported: {}",
-                        connectorConfig.getEventConvertingFailureHandlingMode(), e);
+                LOGGER.warn(
+                        "PIPELINEDEBUG [handleFailure-UNKNOWN] Error while processing event with unsupported mode: {} at offset {} — EVENT DROPPED",
+                        connectorConfig.getEventConvertingFailureHandlingMode(), offsetContext.getOffset(), e);
                 break;
         }
     }

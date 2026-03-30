@@ -6,6 +6,7 @@
 package io.debezium.connector.mongodb;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.bson.BsonDocument;
 import org.slf4j.Logger;
@@ -48,6 +49,18 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
     private final MongoDbStreamingChangeEventSourceMetrics streamingMetrics;
     private final SnapshotterService snapshotterService;
     private MongoDbOffsetContext effectiveOffset;
+
+    // Pipeline debug counters
+    private final AtomicLong cursorReceivedCount = new AtomicLong(0);
+    private final AtomicLong cursorNullCount = new AtomicLong(0);
+    private final AtomicLong dispatchedCount = new AtomicLong(0);
+    private final AtomicLong dispatchReturnedFalseCount = new AtomicLong(0);
+    private final AtomicLong heartbeatCount = new AtomicLong(0);
+    private final AtomicLong errorCount = new AtomicLong(0);
+    private final AtomicLong splitFragmentCount = new AtomicLong(0);
+    private final AtomicLong fullDocNullCount = new AtomicLong(0);
+    private volatile long lastConsumerLogTime = System.currentTimeMillis();
+    private static final long CONSUMER_LOG_INTERVAL_MS = 10_000;
 
     public MongoDbStreamingChangeEventSource(MongoDbConnectorConfig connectorConfig, MongoDbTaskContext taskContext,
                                              EventDispatcher<MongoDbPartition, CollectionId> dispatcher,
@@ -101,13 +114,23 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
         LOGGER.info("Reading change stream");
         final SplitEventHandler<BsonDocument> splitHandler = new SplitEventHandler<>();
         final ChangeStreamIterable<BsonDocument> stream = initChangeStream(client, effectiveOffset);
+        if (connectorConfig.isStreamingOffsetLagEnabled()) {
+            effectiveOffset.enableOffsetLag();
+        }
 
         try (var cursor = BufferingChangeStreamCursor.fromIterable(stream, taskContext, streamingMetrics, clock).start()) {
             while (context.isRunning()) {
                 waitWhenStreamingPaused(context, cursor);
+                effectiveOffset.snapshotForLagAtBatchBoundary();
                 var resumableEvent = cursor.tryNext();
                 if (resumableEvent == null) {
+                    cursorNullCount.incrementAndGet();
+                    logConsumerCountersIfNeeded();
                     continue;
+                }
+
+                if (resumableEvent.hasDocument()) {
+                    cursorReceivedCount.incrementAndGet();
                 }
 
                 var result = resumableEvent.document
@@ -115,13 +138,31 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
                         .orElseGet(() -> errorHandled(() -> dispatchHeartbeatEvent(resumableEvent, partition, effectiveOffset)));
 
                 if (result == StreamStatus.ERROR) {
+                    errorCount.incrementAndGet();
+                    LOGGER.info("PIPELINEDEBUG readChangeStream exiting on ERROR. Counters: cursorReceived={}, cursorNull={}, dispatched={}, heartbeat={}, errors={}",
+                            cursorReceivedCount.get(), cursorNullCount.get(), dispatchedCount.get(), heartbeatCount.get(), errorCount.get());
                     return;
                 }
+                logConsumerCountersIfNeeded();
             }
+            LOGGER.info(
+                    "PIPELINEDEBUG readChangeStream loop ended (context not running). Counters: cursorReceived={}, cursorNull={}, dispatched={}, heartbeat={}, errors={}",
+                    cursorReceivedCount.get(), cursorNullCount.get(), dispatchedCount.get(), heartbeatCount.get(), errorCount.get());
         }
         catch (MongoException e) {
             LOGGER.error("Error while reading change stream", e);
             errorHandler.setProducerThrowable(e);
+        }
+    }
+
+    private void logConsumerCountersIfNeeded() {
+        long now = System.currentTimeMillis();
+        if (now - lastConsumerLogTime >= CONSUMER_LOG_INTERVAL_MS) {
+            lastConsumerLogTime = now;
+            LOGGER.info(
+                    "PIPELINEDEBUG [consumer] cursorReceived={}, cursorNull={}, dispatched={}, dispatchFalse={}, heartbeat={}, errors={}, splitFragments={}, fullDocNull={}",
+                    cursorReceivedCount.get(), cursorNullCount.get(), dispatchedCount.get(), dispatchReturnedFalseCount.get(),
+                    heartbeatCount.get(), errorCount.get(), splitFragmentCount.get(), fullDocNullCount.get());
         }
     }
 
@@ -144,10 +185,24 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
                                                      MongoDbPartition partition,
                                                      MongoDbOffsetContext offsetContext) {
         LOGGER.trace("Arrived Change Stream event: {}", document);
-        return splitHandler
-                .handle(document)
-                .map(event -> errorHandled(() -> dispatchChangeEvent(event, partition, offsetContext)))
-                .orElse(StreamStatus.NEXT);
+
+        if (document.getFullDocument() == null) {
+            fullDocNullCount.incrementAndGet();
+            LOGGER.warn("PIPELINEDEBUG [fullDocNull] op={}, key={}, token={}",
+                    document.getOperationTypeString(),
+                    document.getDocumentKey(),
+                    document.getResumeToken());
+        }
+
+        var handled = splitHandler.handle(document);
+        if (handled.isEmpty()) {
+            splitFragmentCount.incrementAndGet();
+            LOGGER.info("PIPELINEDEBUG [splitFragment] event is a non-final fragment, buffered. key={}, token={}",
+                    document.getDocumentKey(), document.getResumeToken());
+            return StreamStatus.NEXT;
+        }
+
+        return errorHandled(() -> dispatchChangeEvent(handled.get(), partition, offsetContext));
     }
 
     private void dispatchChangeEvent(
@@ -161,7 +216,16 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
 
         var emitter = new MongoDbChangeRecordEmitter(partition, offsetContext, clock, event, connectorConfig);
         offsetContext.changeStreamEvent(event);
-        dispatcher.dispatchDataChangeEvent(partition, collectionId, emitter);
+        boolean result = dispatcher.dispatchDataChangeEvent(partition, collectionId, emitter);
+        dispatchedCount.incrementAndGet();
+
+        if (!result) {
+            dispatchReturnedFalseCount.incrementAndGet();
+            LOGGER.warn("PIPELINEDEBUG [dispatchFailed] dispatchDataChangeEvent returned false! op={}, key={}, token={}",
+                    event.getOperationTypeString(),
+                    event.getDocumentKey(),
+                    event.getResumeToken());
+        }
     }
 
     private void dispatchHeartbeatEvent(
@@ -172,6 +236,7 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
         LOGGER.trace("No Change Stream event arrived");
         offsetContext.noEvent(event);
         dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
+        heartbeatCount.incrementAndGet();
     }
 
     private StreamStatus errorHandled(BlockingRunnable action) {
@@ -180,11 +245,12 @@ public class MongoDbStreamingChangeEventSource implements StreamingChangeEventSo
             return StreamStatus.DISPATCHED;
         }
         catch (InterruptedException e) {
-            LOGGER.info("Replicator thread is interrupted");
+            LOGGER.warn("PIPELINEDEBUG [errorHandled] InterruptedException caught — returning ERROR, event may be lost", e);
             Thread.currentThread().interrupt();
             return StreamStatus.ERROR;
         }
         catch (Exception e) {
+            LOGGER.warn("PIPELINEDEBUG [errorHandled] Exception caught — returning ERROR: {}", e.getClass().getName(), e);
             errorHandler.setProducerThrowable(e);
             return StreamStatus.ERROR;
         }
